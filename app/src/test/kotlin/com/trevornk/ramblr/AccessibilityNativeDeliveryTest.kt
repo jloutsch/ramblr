@@ -53,6 +53,8 @@ class AccessibilityNativeDeliveryTest {
     private val listener get() = service.runtimeListener
     private val main get() = shadowOf(Looper.getMainLooper())
     private val attemptedWrites = mutableListOf<EditText>()
+    private val attemptedActions = mutableListOf<Int>()
+    private var caretReported = true
 
     @Before fun setUp() {
         editorHost = Robolectric.buildActivity(Activity::class.java).setup()
@@ -153,6 +155,34 @@ class AccessibilityNativeDeliveryTest {
         assertEquals(PRIOR_CLIP, clipboardText())
     }
 
+    // Claude (Compose) and WhatsApp report selection -1..-1 for a focused, usable message box.
+    @Test fun unreportedCaretStillDeliversAtTheCaretWithoutRewritingTheDraft() {
+        val original = editor()
+        caretReported = false
+        showFocus(original)
+
+        listener.onEnterTranscribingUi()
+        listener.deliverText(PAYLOAD, null, null, null, 2_000)
+
+        assertEquals(MERGED, original.text.toString())
+        assertEquals("The draft must never be rewritten whole", listOf(AccessibilityNodeInfo.ACTION_PASTE), attemptedActions)
+    }
+
+    @Test fun unreportedCaretStillRefusesAFieldOtherThanTheCapturedOne() {
+        val original = editor()
+        val sibling = editor()
+        caretReported = false
+        showFocus(original)
+        listener.onEnterTranscribingUi()
+
+        showFocus(sibling)
+        listener.deliverText(PAYLOAD, null, null, null, 2_000)
+
+        assertEquals(BEFORE, original.text.toString())
+        assertEquals(BEFORE, sibling.text.toString())
+        assertTrue(attemptedWrites.isEmpty())
+    }
+
     private fun scheduleRetry(original: EditText) {
         showFocus(original)
         listener.onEnterTranscribingUi()
@@ -204,16 +234,17 @@ class AccessibilityNativeDeliveryTest {
             isEnabled = true
             isVisibleToUser = true
             text = field.text.toString()
-            setTextSelection(field.selectionStart, field.selectionEnd)
+            if (caretReported) setTextSelection(field.selectionStart, field.selectionEnd) else setTextSelection(-1, -1)
             val node = this
             Shadow.extract<NodeShadow>(node).setOnPerformActionListener { action, args ->
                 if (action == AccessibilityNodeInfo.ACTION_SET_TEXT || action == AccessibilityNodeInfo.ACTION_PASTE) {
                     attemptedWrites += field
+                    attemptedActions += action
                 }
                 val accepted = field.performAccessibilityAction(action, args)
                 if (accepted) {
                     node.text = field.text.toString()
-                    node.setTextSelection(field.selectionStart, field.selectionEnd)
+                    if (caretReported) node.setTextSelection(field.selectionStart, field.selectionEnd)
                 }
                 accepted
             }

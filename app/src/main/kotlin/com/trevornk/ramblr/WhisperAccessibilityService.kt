@@ -4456,19 +4456,44 @@ open class WhisperAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private fun refreshNativeMergeSnapshot(node: AccessibilityNodeInfo, expectedPackage: String): Boolean = try {
-        if (!refreshNode(node) || !node.isEligibleNativeEditor(expectedPackage) ||
-            !nativeEditorIsCurrent(node, expectedPackage)
-        ) false else {
-            // A visible hint is an empty buffer. Otherwise a destructive whole-field merge
-            // needs a readable draft and selection in the same refreshed snapshot.
+    private fun refreshNativeMergeSnapshot(node: AccessibilityNodeInfo, expectedPackage: String): MergeSnapshot = try {
+        // A visible hint is an empty buffer. Otherwise a destructive whole-field merge
+        // needs a readable draft and selection in the same refreshed snapshot.
+        fun selectionReadable(): Boolean {
             val length = node.text?.length ?: 0
-            node.isShowingHintText ||
+            return node.isShowingHintText ||
                 (node.textSelectionStart in 0..length && node.textSelectionEnd in 0..length)
+        }
+        val refusal = when {
+            !refreshNode(node) -> "refresh failed"
+            !node.isEligibleNativeEditor(expectedPackage) -> "not an eligible editor"
+            !nativeEditorIsCurrent(node, expectedPackage) -> "not the focused editor"
+            else -> null
+        }
+        when {
+            refusal != null -> {
+                logNativeNode("Native write refused: $refusal", node)
+                MergeSnapshot.UNAVAILABLE
+            }
+            !selectionReadable() -> {
+                logNativeNode("Native caret unreadable, inserting at the caret", node)
+                MergeSnapshot.CARET_UNREADABLE
+            }
+            else -> MergeSnapshot.READY
         }
     } catch (failure: RuntimeException) {
         Log.w(TAG, "Couldn't read native injection snapshot", failure)
-        false
+        MergeSnapshot.UNAVAILABLE
+    }
+
+    /** Logs a native delivery decision with the node's state, never its text. */
+    private fun logNativeNode(decision: String, node: AccessibilityNodeInfo) {
+        Log.i(
+            TAG,
+            "$decision; focused=${node.isFocused} editable=${node.isEditable} " +
+                "enabled=${node.isEnabled} visible=${node.isVisibleToUser} hint=${node.isShowingHintText} " +
+                "textLength=${node.text?.length} selection=${node.textSelectionStart}..${node.textSelectionEnd}",
+        )
     }
 
     private fun guardNativeWrites(destination: AccessibilityTextDestination, expectedPackage: String): TextDestination =
@@ -4510,7 +4535,7 @@ open class WhisperAccessibilityService : AccessibilityService() {
         retryPackage: String? = null,
     ): TextCommitResult {
         val destination = AccessibilityTextDestination(node, ownedWriteKey = ownedWriteKey)
-        if (retryPackage != null && !refreshNativeMergeSnapshot(node, retryPackage)) {
+        if (retryPackage != null && refreshNativeMergeSnapshot(node, retryPackage) != MergeSnapshot.READY) {
             return TextCommitResult(InjectMethod.NONE, mergeSnapshotUnavailable = true)
         }
         return DictationTextWriter.commitClosingStreamingSpan(
@@ -4558,6 +4583,14 @@ open class WhisperAccessibilityService : AccessibilityService() {
         if (nativeEditor && (expectedPackage == null || target?.isPassword == true ||
                 (target?.node != null && target.node != node))
         ) {
+            logNativeNode(
+                when {
+                    expectedPackage == null -> "Native write refused: no package"
+                    target?.isPassword == true -> "Native write refused: password field"
+                    else -> "Native write refused: not the node captured at dictation start"
+                },
+                node,
+            )
             return TextCommitResult(InjectMethod.NONE, mergeSnapshotUnavailable = true)
         }
 

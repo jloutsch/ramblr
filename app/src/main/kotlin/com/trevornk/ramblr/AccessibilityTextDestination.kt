@@ -51,6 +51,8 @@ class AccessibilityTextDestination(
         node.viewIdResourceName,
     )
 
+    override fun readRawText(): String = node.text?.toString().orEmpty()
+
     // #373: selection and caret are exposed in logical coordinates (the text as we wrote it). WhatsApp's
     // search field holds a hidden U+200B and reports/accepts selection in raw coordinates, one past.
     private fun hiddenPrefixLength(): Int =

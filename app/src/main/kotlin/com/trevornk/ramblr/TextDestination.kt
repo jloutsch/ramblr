@@ -58,6 +58,12 @@ interface TextDestination {
     fun readText(): String
 
     /**
+     * The content exactly as the destination reports it, placeholder included. [readText] reads ""
+     * while the caret is unreported, so only this can show whether an insert landed there.
+     */
+    fun readRawText(): String = readText()
+
+    /**
      * Caret/selection anchor, in the coordinate space of [readText]. Negative when unreported.
      *
      * Accessibility: `AccessibilityNodeInfo.getTextSelectionStart()`.
@@ -162,6 +168,16 @@ interface TextDestination {
      * IME: `commitText(text, 1)`.
      */
     fun insertAtCaretNatively(text: String): Boolean = false
+}
+
+/** What a bound destination's refreshed state allows [DictationTextWriter.commit] to do. */
+internal enum class MergeSnapshot {
+    /** Draft and caret are both readable: the whole-field merge is safe. */
+    READY,
+    /** The right field, but its caret is unreported, so its text may be a placeholder or a draft. */
+    CARET_UNREADABLE,
+    /** Not verifiably the intended field: nothing may be written. */
+    UNAVAILABLE,
 }
 
 /** Injectable pause so the write-confirmation loop is deterministic under test. */
@@ -365,16 +381,46 @@ object DictationTextWriter {
     fun commit(destination: TextDestination, text: String, pause: WritePause = WritePause.REAL): TextCommitResult =
         commit(destination, text, refreshMergeSnapshot = null, pause = pause)
 
+    /**
+     * Delivery into a verified field whose caret is unreported (Claude's and WhatsApp's message
+     * boxes report -1..-1). Its text may be a placeholder or a real draft, so it is never rewritten
+     * whole: the app inserts at its own caret, by input connection or else one paste. The result
+     * carries no priorText, so undo degrades to clipboard-only.
+     */
+    private fun commitAtUnreadableCaret(destination: TextDestination, text: String, pause: WritePause): TextCommitResult {
+        val before = destination.readRawText()
+        if (destination.commitViaInputConnection(text)) {
+            if (awaitInserted(destination, before, pause)) return TextCommitResult(InjectMethod.DIRECT)
+            diagnostic("Input-connection commit was sent but the field is unchanged; falling back to paste")
+        }
+        if (destination.pasteFromClipboard(text)) return TextCommitResult(InjectMethod.FROM_CLIPBOARD)
+        return TextCommitResult(InjectMethod.NONE, mergeSnapshotUnavailable = true)
+    }
+
+    /** Whether an insert over raw text [before] took effect. A caret that becomes reported counts
+     *  too: dictating a placeholder's own words leaves the raw text identical. */
+    private fun awaitInserted(destination: TextDestination, before: String, pause: WritePause): Boolean {
+        var waited = 0L
+        while (true) {
+            if (!destination.refresh() || destination.readRawText() != before || destination.selectionStart() >= 0) return true
+            if (waited >= LAND_TIMEOUT_MS) return false
+            pause.sleep(LAND_POLL_MS)
+            waited += LAND_POLL_MS
+        }
+    }
+
     internal fun commit(
         destination: TextDestination,
         text: String,
-        refreshMergeSnapshot: (() -> Boolean)?,
+        refreshMergeSnapshot: (() -> MergeSnapshot)?,
         pause: WritePause = WritePause.REAL,
     ): TextCommitResult {
         destination.prepareForWrite()
 
-        if (refreshMergeSnapshot != null && !refreshMergeSnapshot()) {
-            return TextCommitResult(InjectMethod.NONE, mergeSnapshotUnavailable = true)
+        when (refreshMergeSnapshot?.invoke()) {
+            MergeSnapshot.UNAVAILABLE -> return TextCommitResult(InjectMethod.NONE, mergeSnapshotUnavailable = true)
+            MergeSnapshot.CARET_UNREADABLE -> return commitAtUnreadableCaret(destination, text, pause)
+            MergeSnapshot.READY, null -> Unit
         }
 
         if (destination.acceptsDirectWrite()) {
